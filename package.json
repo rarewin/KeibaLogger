@@ -7,6 +7,7 @@
     "build": "next build",
     "start": "next start",
     "lint": "eslint",
+    "test": "tsx --test tests/**/*.test.ts",
     "format": "biome format --write .",
     "check": "biome check .",
     "db:push": "prisma db push",
@@ -33,12 +34,14 @@
     "eslint": "^9",
     "eslint-config-next": "16.2.10",
     "prisma": "^7.8.0",
+    "tsx": "^4.23.15",
     "typescript": "^5"
   },
   "allowScripts": {
     "better-sqlite3": true,
     "@prisma/engines": true,
     "prisma": true,
+    "esbuild": true,
     "sharp": true,
     "unrs-resolver": true
   }
