@@ -87,7 +87,7 @@ function parseNumList(str: string): string[] {
     .replace(/[０-９]/g, (s) => String.fromCharCode(s.charCodeAt(0) - 0xfee0))
     .split(/[,、\s]+/)
     .map((x) => x.trim())
-    .filter(Boolean);
+    .filter((x) => Boolean(x) && x !== "-");
 }
 
 // Sanitizes racing ticket selection by filtering out horse/bracket numbers that exceed limits
@@ -118,15 +118,38 @@ function sanitizeTicketSelection(
     return filtered ? `BOX ${filtered}` : "";
   }
 
-  const normalizedClean = clean.replace(/[ー―−－–—〜~=➔→⇒★]+/g, "-");
+  // Extract modifier suffix if present (e.g. "(マルチ)", "(2着固定)", "マルチ", etc.)
+  let modifierSuffix = "";
+  const multiMatch = clean.match(
+    /(\s*(?:\([^)]*マルチ[^)]*\)|（[^)]*マルチ[^)]*）|マルチ|MULTI))/i,
+  );
+  const fixMatch = clean.match(
+    /(\s*(?:\([^)]*(?:着固定|着)[^)]*\)|（[^)]*(?:着固定|着)[^)]*）|[1-3][・,\s-]*[1-3]着(?:固定)?|[1-3]着(?:固定)?))/i,
+  );
+  if (multiMatch) {
+    modifierSuffix = ` ${multiMatch[1].trim()}`;
+  } else if (fixMatch) {
+    modifierSuffix = ` ${fixMatch[1].trim()}`;
+  }
+
+  const cleanForSections = clean
+    .replace(/\(.*?\)/g, "")
+    .replace(/（.*?）/g, "")
+    .replace(/マルチ|MULTI/gi, "")
+    .replace(/[1-3][・,\s-]*[1-3]着(?:固定)?/g, "")
+    .replace(/[1-3]着(?:固定)?/g, "")
+    .trim();
+
+  const normalizedClean = cleanForSections.replace(/[ー―−－–—〜~=➔→⇒★]+/g, "-");
   const sections = normalizedClean.split("-");
   if (sections.length > 1) {
     const filteredSections = sections.map((s) => filterAndFormatNums(s));
     if (filteredSections.every((s) => !s)) return "";
-    return filteredSections.join(" - ");
+    return `${filteredSections.join(" - ")}${modifierSuffix}`;
   }
 
-  return filterAndFormatNums(clean);
+  const filtered = filterAndFormatNums(cleanForSections);
+  return filtered ? `${filtered}${modifierSuffix}` : "";
 }
 
 // Expands racing notations (BOX, Nagashi, Formations) into discrete tickets (e.g. "3-6", "3-4")
@@ -173,16 +196,155 @@ function expandTicketSelection(
     );
   }
 
+  // Check Nagashi modifier options (マルチ, 着固定)
+  const isMulti = /マルチ|MULTI/i.test(clean);
+  let fixType = "default";
+  if (/1[・,\s-]*2着/i.test(clean) || /1着.*2着/i.test(clean)) {
+    fixType = "1_2";
+  } else if (/1[・,\s-]*3着/i.test(clean) || /1着.*3着/i.test(clean)) {
+    fixType = "1_3";
+  } else if (/2[・,\s-]*3着/i.test(clean) || /2着.*3着/i.test(clean)) {
+    fixType = "2_3";
+  } else if (/2着/i.test(clean)) {
+    fixType = "2";
+  } else if (/3着/i.test(clean)) {
+    fixType = "3";
+  } else if (/1着/i.test(clean)) {
+    fixType = "1";
+  }
+
+  // Clean modifiers before splitting sections
+  const cleanForSections = clean
+    .replace(/\(.*?\)/g, "")
+    .replace(/（.*?）/g, "")
+    .replace(/マルチ|MULTI/gi, "")
+    .replace(/[1-3][・,\s-]*[1-3]着(?:固定)?/g, "")
+    .replace(/[1-3]着(?:固定)?/g, "")
+    .trim();
+
   // 3. Nagashi (流し) & Formation (フォーメーション)
   // Splits sections by "-", "=>", "→", "⇒" or "★"
-  const normalizedClean = clean.replace(/[ー―−－–—〜~=➔→⇒★]+/g, "-");
+  const normalizedClean = cleanForSections.replace(/[ー―−－–—〜~=➔→⇒★]+/g, "-");
   const sections = normalizedClean
     .split("-")
     .map((s) => parseNumList(s))
     .filter((arr) => arr.length > 0);
 
   if (sections.length > 1) {
-    // 3.1 Formation (e.g., "1,2 - 3,4 - 5,6")
+    // 3.1 Nagashi (流し)
+    // Check Nagashi if modifiers are present or if sections length is 2 for 3-horse wagers
+    if (
+      sections.length === 2 &&
+      (isMulti || fixType !== "default" || size === 3)
+    ) {
+      const axis = sections[0];
+      const opponents = sections[1];
+      const axisCount = axis.length;
+
+      // 2-Horse wagers (Exacta / 馬単)
+      if (size === 2) {
+        const results: string[] = [];
+        for (const singleAxis of axis) {
+          for (const opp of opponents) {
+            if (singleAxis === opp) continue;
+            if (isOrderSensitive) {
+              if (isMulti) {
+                results.push(`${singleAxis}-${opp}`);
+                results.push(`${opp}-${singleAxis}`);
+              } else if (fixType === "2") {
+                results.push(`${opp}-${singleAxis}`);
+              } else {
+                results.push(`${singleAxis}-${opp}`);
+              }
+            } else {
+              results.push(
+                [singleAxis, opp].sort((a, b) => Number(a) - Number(b)).join("-"),
+              );
+            }
+          }
+        }
+        return Array.from(new Set(results));
+      }
+
+      // 3-Horse wagers (Trio / Trifecta / 3連複 / 3連単)
+      if (size === 3) {
+        const results: string[] = [];
+        if (axisCount === 1) {
+          // 1頭軸流し
+          const singleAxis = axis[0];
+          const oppCombos = getCombinations(opponents, 2);
+          for (const combo of oppCombos) {
+            if (combo.includes(singleAxis)) continue;
+            const [o1, o2] = combo;
+
+            if (isOrderSensitive) {
+              // 3連単 1頭軸
+              if (isMulti) {
+                results.push(`${singleAxis}-${o1}-${o2}`);
+                results.push(`${singleAxis}-${o2}-${o1}`);
+                results.push(`${o1}-${singleAxis}-${o2}`);
+                results.push(`${o2}-${singleAxis}-${o1}`);
+                results.push(`${o1}-${o2}-${singleAxis}`);
+                results.push(`${o2}-${o1}-${singleAxis}`);
+              } else if (fixType === "2") {
+                results.push(`${o1}-${singleAxis}-${o2}`);
+                results.push(`${o2}-${singleAxis}-${o1}`);
+              } else if (fixType === "3") {
+                results.push(`${o1}-${o2}-${singleAxis}`);
+                results.push(`${o2}-${o1}-${singleAxis}`);
+              } else {
+                // 1着固定 (デフォルト)
+                results.push(`${singleAxis}-${o1}-${o2}`);
+                results.push(`${singleAxis}-${o2}-${o1}`);
+              }
+            } else {
+              // 3連複 1頭軸
+              results.push(
+                [singleAxis, ...combo]
+                  .sort((a, b) => Number(a) - Number(b))
+                  .join("-"),
+              );
+            }
+          }
+        } else if (axisCount === 2) {
+          // 2頭軸流し
+          const axis1 = axis[0];
+          const axis2 = axis[1];
+          for (const opp of opponents) {
+            if (opp === axis1 || opp === axis2) continue;
+
+            if (isOrderSensitive) {
+              // 3連単 2頭軸
+              if (isMulti) {
+                results.push(`${axis1}-${axis2}-${opp}`);
+                results.push(`${axis1}-${opp}-${axis2}`);
+                results.push(`${axis2}-${axis1}-${opp}`);
+                results.push(`${axis2}-${opp}-${axis1}`);
+                results.push(`${opp}-${axis1}-${axis2}`);
+                results.push(`${opp}-${axis2}-${axis1}`);
+              } else if (fixType === "1_3") {
+                results.push(`${axis1}-${opp}-${axis2}`);
+              } else if (fixType === "2_3") {
+                results.push(`${opp}-${axis1}-${axis2}`);
+              } else {
+                // 1・2着固定 (デフォルト)
+                results.push(`${axis1}-${axis2}-${opp}`);
+              }
+            } else {
+              // 3連複 2頭軸
+              results.push(
+                [axis1, axis2, opp]
+                  .sort((a, b) => Number(a) - Number(b))
+                  .join("-"),
+              );
+            }
+          }
+        }
+        return Array.from(new Set(results));
+      }
+    }
+
+    // 3.2 Formation (e.g., "1,2 - 3,4 - 5,6")
     if (sections.length === size) {
       const results: string[] = [];
 
@@ -210,16 +372,12 @@ function expandTicketSelection(
       return Array.from(new Set(results));
     }
 
-    // 3.2 Nagashi (流し) (e.g., "1 - 2,3,4")
-    if (sections.length === 2) {
+    // 3.3 Fallback Nagashi for normal 2-section wagers without modifiers (e.g. 馬連 "1 - 2,3,4")
+    if (sections.length === 2 && size === 2) {
       const axis = sections[0];
       const opponents = sections[1];
-      const axisCount = axis.length;
-
-      // 2-Horse wagers (Quinella/Exacta/Wide) -> axis must be 1 horse
-      if (size === 2 && axisCount === 1) {
-        const results: string[] = [];
-        const singleAxis = axis[0];
+      const results: string[] = [];
+      for (const singleAxis of axis) {
         for (const opp of opponents) {
           if (singleAxis === opp) continue;
           if (isOrderSensitive) {
@@ -230,48 +388,8 @@ function expandTicketSelection(
             );
           }
         }
-        return results;
       }
-
-      // 3-Horse wagers (Trio/Trifecta) -> axis can be 1 or 2 horses
-      if (size === 3) {
-        const results: string[] = [];
-        if (axisCount === 1) {
-          // 1-Horse Axis (needs 2 from opponents)
-          const singleAxis = axis[0];
-          const oppCombos = getCombinations(opponents, 2);
-          for (const combo of oppCombos) {
-            if (combo.includes(singleAxis)) continue;
-            if (isOrderSensitive) {
-              results.push(`${singleAxis}-${combo[0]}-${combo[1]}`);
-              results.push(`${singleAxis}-${combo[1]}-${combo[0]}`);
-            } else {
-              results.push(
-                [singleAxis, ...combo]
-                  .sort((a, b) => Number(a) - Number(b))
-                  .join("-"),
-              );
-            }
-          }
-        } else if (axisCount === 2) {
-          // 2-Horse Axis (needs 1 from opponents)
-          const axis1 = axis[0];
-          const axis2 = axis[1];
-          for (const opp of opponents) {
-            if (opp === axis1 || opp === axis2) continue;
-            if (isOrderSensitive) {
-              results.push(`${axis1}-${axis2}-${opp}`);
-            } else {
-              results.push(
-                [axis1, axis2, opp]
-                  .sort((a, b) => Number(a) - Number(b))
-                  .join("-"),
-              );
-            }
-          }
-        }
-        return results;
-      }
+      return Array.from(new Set(results));
     }
   }
 
@@ -757,6 +875,8 @@ export default function Home() {
   const [guiBetType, setGuiBetType] = useState<"normal" | "nagashi" | "box">(
     "normal",
   );
+  const [guiNagashiAxisCount, setGuiNagashiAxisCount] = useState<1 | 2>(1);
+  const [guiNagashiOption, setGuiNagashiOption] = useState<string>("default");
   const [guiSelection1, setGuiSelection1] = useState<number[]>([]);
   const [guiSelection2, setGuiSelection2] = useState<number[]>([]);
   const [guiSelection3, setGuiSelection3] = useState<number[]>([]);
@@ -764,6 +884,8 @@ export default function Home() {
   const resetTicketGuiState = () => {
     setActiveTicketGuiIndex(null);
     setGuiBetType("normal");
+    setGuiNagashiAxisCount(1);
+    setGuiNagashiOption("default");
     setGuiSelection1([]);
     setGuiSelection2([]);
     setGuiSelection3([]);
@@ -1736,21 +1858,100 @@ export default function Home() {
     sel1: number[],
     sel2: number[],
     sel3: number[],
+    nagashiAxisCount?: 1 | 2,
+    nagashiOption?: string,
   ) => {
     let resultStr = "";
     const s1 = [...sel1].sort((a, b) => a - b).join(",");
     const s2 = [...sel2].sort((a, b) => a - b).join(",");
     const s3 = [...sel3].sort((a, b) => a - b).join(",");
 
+    const curNagashiAxis = nagashiAxisCount ?? guiNagashiAxisCount;
+    const curNagashiOpt = nagashiOption ?? guiNagashiOption;
+
     if (betType === "box") {
       if (s1) {
         resultStr = `BOX ${s1}`;
       }
     } else if (betType === "nagashi") {
-      if (s1 && s2) {
-        resultStr = `${s1} - ${s2}`;
+      const normType = normalizeTicketType(ticketType);
+
+      if (normType === "馬単") {
+        if (s1 && s2) {
+          if (curNagashiOpt === "multi") {
+            resultStr = `${s1} - ${s2} (マルチ)`;
+          } else if (curNagashiOpt === "2着固定") {
+            resultStr = `${s1} - ${s2} (2着固定)`;
+          } else {
+            resultStr = `${s1} - ${s2}`;
+          }
+        } else {
+          resultStr = s1 || s2;
+        }
+      } else if (normType === "3連単") {
+        if (curNagashiAxis === 2) {
+          // 2頭軸: sel1 is axis 1, sel2 is axis 2, sel3 is opponents
+          const axisParts: string[] = [];
+          if (s1) axisParts.push(s1);
+          if (s2) axisParts.push(s2);
+          const sAxes = axisParts.join(",");
+
+          if (sAxes && s3) {
+            if (curNagashiOpt === "multi") {
+              resultStr = `${sAxes} - ${s3} (マルチ)`;
+            } else if (curNagashiOpt === "1_3着固定") {
+              resultStr = `${sAxes} - ${s3} (1・3着固定)`;
+            } else if (curNagashiOpt === "2_3着固定") {
+              resultStr = `${sAxes} - ${s3} (2・3着固定)`;
+            } else {
+              resultStr = `${sAxes} - ${s3} (1・2着固定)`;
+            }
+          } else {
+            resultStr = sAxes || s3;
+          }
+        } else {
+          // 1頭軸: sel1 is axis, sel2 is opponents
+          if (s1 && s2) {
+            if (curNagashiOpt === "multi") {
+              resultStr = `${s1} - ${s2} (マルチ)`;
+            } else if (curNagashiOpt === "2着固定") {
+              resultStr = `${s1} - ${s2} (2着固定)`;
+            } else if (curNagashiOpt === "3着固定") {
+              resultStr = `${s1} - ${s2} (3着固定)`;
+            } else {
+              resultStr = `${s1} - ${s2}`;
+            }
+          } else {
+            resultStr = s1 || s2;
+          }
+        }
+      } else if (normType === "3連複") {
+        if (curNagashiAxis === 2) {
+          // 2頭軸: sel1 is axis 1, sel2 is axis 2, sel3 is opponents
+          const axisParts: string[] = [];
+          if (s1) axisParts.push(s1);
+          if (s2) axisParts.push(s2);
+          const sAxes = axisParts.join(",");
+          if (sAxes && s3) {
+            resultStr = `${sAxes} - ${s3}`;
+          } else {
+            resultStr = sAxes || s3;
+          }
+        } else {
+          // 1頭軸
+          if (s1 && s2) {
+            resultStr = `${s1} - ${s2}`;
+          } else {
+            resultStr = s1 || s2;
+          }
+        }
       } else {
-        resultStr = s1 || s2;
+        // 枠連, 馬連, ワイド
+        if (s1 && s2) {
+          resultStr = `${s1} - ${s2}`;
+        } else {
+          resultStr = s1 || s2;
+        }
       }
     } else {
       const parts = [];
@@ -1792,8 +1993,11 @@ export default function Home() {
     let sel1: number[] = [];
     let sel2: number[] = [];
     let sel3: number[] = [];
+    let nagashiAxisCount: 1 | 2 = 1;
+    let nagashiOption = "default";
 
-    const isWakuRen = normalizeTicketType(ticketType) === "枠連";
+    const normType = normalizeTicketType(ticketType);
+    const isWakuRen = normType === "枠連";
     const maxHorseNumber = isWakuRen
       ? 8
       : fetchedHorses.length > 0
@@ -1811,15 +2015,91 @@ export default function Home() {
       const raw = clean.replace(/BOX|ボックス/gi, "");
       sel1 = parseNumbers(raw);
     } else {
-      const normalizedClean = clean.replace(/[ー―−－–—〜~=➔→⇒★]+/g, "-");
-      const sections = normalizedClean.split("-");
-      if (sections.length > 1) {
-        sel1 = parseNumbers(sections[0]);
-        if (sections[1]) sel2 = parseNumbers(sections[1]);
-        if (sections[2]) sel3 = parseNumbers(sections[2]);
+      const isMulti = /マルチ|MULTI/i.test(clean);
+      let fixType = "default";
+      if (/1[・,\s-]*2着/i.test(clean) || /1着.*2着/i.test(clean)) {
+        fixType = "1_2";
+      } else if (/1[・,\s-]*3着/i.test(clean) || /1着.*3着/i.test(clean)) {
+        fixType = "1_3";
+      } else if (/2[・,\s-]*3着/i.test(clean) || /2着.*3着/i.test(clean)) {
+        fixType = "2_3";
+      } else if (/2着/i.test(clean)) {
+        fixType = "2";
+      } else if (/3着/i.test(clean)) {
+        fixType = "3";
+      } else if (/1着/i.test(clean)) {
+        fixType = "1";
+      }
 
-        if (sections.length === 2) {
+      const cleanForSections = clean
+        .replace(/\(.*?\)/g, "")
+        .replace(/（.*?）/g, "")
+        .replace(/マルチ|MULTI/gi, "")
+        .replace(/[1-3][・,\s-]*[1-3]着(?:固定)?/g, "")
+        .replace(/[1-3]着(?:固定)?/g, "")
+        .trim();
+
+      const normalizedClean = cleanForSections.replace(/[ー―−－–—〜~=➔→⇒★]+/g, "-");
+      const sections = normalizedClean.split("-");
+
+      if (sections.length > 1) {
+        if (
+          isMulti ||
+          fixType !== "default" ||
+          sections.length === 2
+        ) {
           betType = "nagashi";
+          if (isMulti) {
+            nagashiOption = "multi";
+          } else if (fixType === "2") {
+            nagashiOption = "2着固定";
+          } else if (fixType === "3") {
+            nagashiOption = "3着固定";
+          } else if (fixType === "1_3") {
+            nagashiOption = "1_3着固定";
+          } else if (fixType === "2_3") {
+            nagashiOption = "2_3着固定";
+          } else if (fixType === "1_2") {
+            nagashiOption = "1_2着固定";
+          } else {
+            nagashiOption = "1着固定";
+          }
+
+          if (sections.length === 2) {
+            const axisNums = parseNumbers(sections[0]);
+            const oppNums = parseNumbers(sections[1]);
+
+            if (
+              (normType === "3連単" || normType === "3連複") &&
+              axisNums.length === 2
+            ) {
+              nagashiAxisCount = 2;
+              sel1 = [axisNums[0]];
+              sel2 = [axisNums[1]];
+              sel3 = oppNums;
+              if (nagashiOption === "1着固定" || nagashiOption === "default") {
+                nagashiOption = "1_2着固定";
+              }
+            } else {
+              nagashiAxisCount = 1;
+              sel1 = axisNums;
+              sel2 = oppNums;
+            }
+          } else {
+            // 3 sections typed
+            if (normType === "3連単" || normType === "3連複") {
+              nagashiAxisCount = 2;
+              sel1 = parseNumbers(sections[0]);
+              sel2 = parseNumbers(sections[1]);
+              sel3 = parseNumbers(sections[2]);
+            }
+          }
+        } else {
+          // Formation
+          betType = "normal";
+          sel1 = parseNumbers(sections[0]);
+          if (sections[1]) sel2 = parseNumbers(sections[1]);
+          if (sections[2]) sel3 = parseNumbers(sections[2]);
         }
       } else if (clean) {
         sel1 = parseNumbers(clean);
@@ -1827,6 +2107,8 @@ export default function Home() {
     }
 
     setGuiBetType(betType);
+    setGuiNagashiAxisCount(nagashiAxisCount);
+    setGuiNagashiOption(nagashiOption);
     setGuiSelection1(sel1);
     setGuiSelection2(sel2);
     setGuiSelection3(sel3);
@@ -4051,15 +4333,23 @@ export default function Home() {
                         {/* GUI markup */}
                         {activeTicketGuiIndex === index &&
                           (() => {
+                            const normT = normalizeTicketType(ticket.type);
+
                             // Determine columns to display
                             let columns: string[] = [];
                             if (guiBetType === "box") {
                               columns = ["選択"];
                             } else if (guiBetType === "nagashi") {
-                              columns = ["軸", "相手"];
+                              if (
+                                (normT === "3連単" || normT === "3連複") &&
+                                guiNagashiAxisCount === 2
+                              ) {
+                                columns = ["軸1", "軸2", "相手"];
+                              } else {
+                                columns = ["軸", "相手"];
+                              }
                             } else {
                               // normal
-                              const normT = normalizeTicketType(ticket.type);
                               if (
                                 ["単勝", "複勝", "応援馬券"].includes(normT)
                               ) {
@@ -4079,7 +4369,7 @@ export default function Home() {
                               }
                             }
 
-                            const isWakuRen = normalizeTicketType(ticket.type) === "枠連";
+                            const isWakuRen = normT === "枠連";
                             const totalHorses = isWakuRen
                               ? 8
                               : fetchedHorses.length > 0
@@ -4112,12 +4402,40 @@ export default function Home() {
 
                               const handleToggle = () => {
                                 let updated: number[];
-                                if (selectedList.includes(num)) {
-                                  updated = selectedList.filter(
-                                    (x) => x !== num,
-                                  );
+                                if (guiBetType === "nagashi") {
+                                  if (guiNagashiAxisCount === 2) {
+                                    // 2-axis: colType 1 (axis1) and colType 2 (axis2) are single-selection
+                                    if (colType === 1 || colType === 2) {
+                                      updated = selectedList.includes(num)
+                                        ? []
+                                        : [num];
+                                    } else {
+                                      // colType 3 (opponent) is multi-selection
+                                      updated = selectedList.includes(num)
+                                        ? selectedList.filter((x) => x !== num)
+                                        : [...selectedList, num];
+                                    }
+                                  } else {
+                                    // 1-axis: colType 1 (axis) is single-selection, colType 2 is multi
+                                    if (colType === 1) {
+                                      updated = selectedList.includes(num)
+                                        ? []
+                                        : [num];
+                                    } else {
+                                      updated = selectedList.includes(num)
+                                        ? selectedList.filter((x) => x !== num)
+                                        : [...selectedList, num];
+                                    }
+                                  }
                                 } else {
-                                  updated = [...selectedList, num];
+                                  // normal / box: regular multi-selection
+                                  if (selectedList.includes(num)) {
+                                    updated = selectedList.filter(
+                                      (x) => x !== num,
+                                    );
+                                  } else {
+                                    updated = [...selectedList, num];
+                                  }
                                 }
                                 setSelectedList(updated);
 
@@ -4134,6 +4452,8 @@ export default function Home() {
                                   s1,
                                   s2,
                                   s3,
+                                  guiNagashiAxisCount,
+                                  guiNagashiOption,
                                 );
                               };
 
@@ -4192,56 +4512,367 @@ export default function Home() {
                                   <div
                                     style={{
                                       display: "flex",
-                                      gap: "0.35rem",
-                                      background: "rgba(0,0,0,0.2)",
-                                      padding: "0.25rem",
-                                      borderRadius: "6px",
+                                      flexDirection: "column",
+                                      gap: "0.4rem",
                                     }}
                                   >
-                                    {[
-                                      {
-                                        key: "normal",
-                                        label: "通常/フォーメーション",
-                                      },
-                                      { key: "nagashi", label: "軸流し" },
-                                      { key: "box", label: "BOX" },
-                                    ].map((tab) => (
-                                      <button
-                                        key={tab.key}
-                                        type="button"
-                                        onClick={() => {
-                                          setGuiBetType(tab.key as any);
-                                          updateTicketSelectionFromGui(
-                                            index,
-                                            ticket.type,
-                                            tab.key as any,
-                                            guiSelection1,
-                                            guiSelection2,
-                                            guiSelection3,
-                                          );
-                                        }}
-                                        className="btn"
+                                    <div
+                                      style={{
+                                        display: "flex",
+                                        gap: "0.35rem",
+                                        background: "rgba(0,0,0,0.2)",
+                                        padding: "0.25rem",
+                                        borderRadius: "6px",
+                                      }}
+                                    >
+                                      {[
+                                        {
+                                          key: "normal",
+                                          label: "通常/フォーメーション",
+                                        },
+                                        { key: "nagashi", label: "軸流し" },
+                                        { key: "box", label: "BOX" },
+                                      ].map((tab) => (
+                                        <button
+                                          key={tab.key}
+                                          type="button"
+                                          onClick={() => {
+                                            setGuiBetType(tab.key as "normal" | "nagashi" | "box");
+                                            updateTicketSelectionFromGui(
+                                              index,
+                                              ticket.type,
+                                              tab.key as "normal" | "nagashi" | "box",
+                                              guiSelection1,
+                                              guiSelection2,
+                                              guiSelection3,
+                                              guiNagashiAxisCount,
+                                              guiNagashiOption,
+                                            );
+                                          }}
+                                          className="btn"
+                                          style={{
+                                            flex: 1,
+                                            padding: "0.35rem",
+                                            fontSize: "0.7rem",
+                                            borderRadius: "4px",
+                                            background:
+                                              guiBetType === tab.key
+                                                ? "var(--grad-primary)"
+                                                : "transparent",
+                                            color:
+                                              guiBetType === tab.key
+                                                ? "#fff"
+                                                : "var(--text-secondary)",
+                                            boxShadow: "none",
+                                            border: "none",
+                                            cursor: "pointer",
+                                          }}
+                                        >
+                                          {tab.label}
+                                        </button>
+                                      ))}
+                                    </div>
+
+                                    {/* Nagashi Sub-options */}
+                                    {guiBetType === "nagashi" && normT === "馬単" && (
+                                      <div
                                         style={{
-                                          flex: 1,
-                                          padding: "0.35rem",
-                                          fontSize: "0.7rem",
-                                          borderRadius: "4px",
-                                          background:
-                                            guiBetType === tab.key
-                                              ? "var(--grad-primary)"
-                                              : "transparent",
-                                          color:
-                                            guiBetType === tab.key
-                                              ? "#fff"
-                                              : "var(--text-secondary)",
-                                          boxShadow: "none",
-                                          border: "none",
-                                          cursor: "pointer",
+                                          display: "flex",
+                                          gap: "0.35rem",
+                                          background: "rgba(0,0,0,0.15)",
+                                          padding: "0.25rem",
+                                          borderRadius: "6px",
                                         }}
                                       >
-                                        {tab.label}
-                                      </button>
-                                    ))}
+                                        {[
+                                          { key: "1着固定", label: "1着固定" },
+                                          { key: "2着固定", label: "2着固定" },
+                                          { key: "multi", label: "マルチ" },
+                                        ].map((opt) => {
+                                          const isSelected =
+                                            guiNagashiOption === opt.key ||
+                                            (opt.key === "1着固定" &&
+                                              (!guiNagashiOption ||
+                                                guiNagashiOption === "default"));
+                                          return (
+                                            <button
+                                              key={opt.key}
+                                              type="button"
+                                              onClick={() => {
+                                                setGuiNagashiOption(opt.key);
+                                                updateTicketSelectionFromGui(
+                                                  index,
+                                                  ticket.type,
+                                                  guiBetType,
+                                                  guiSelection1,
+                                                  guiSelection2,
+                                                  guiSelection3,
+                                                  guiNagashiAxisCount,
+                                                  opt.key,
+                                                );
+                                              }}
+                                              className="btn"
+                                              style={{
+                                                flex: 1,
+                                                padding: "0.3rem",
+                                                fontSize: "0.68rem",
+                                                borderRadius: "4px",
+                                                background: isSelected
+                                                  ? "var(--grad-primary)"
+                                                  : "transparent",
+                                                color: isSelected
+                                                  ? "#fff"
+                                                  : "var(--text-secondary)",
+                                                boxShadow: "none",
+                                                border: "none",
+                                                cursor: "pointer",
+                                              }}
+                                            >
+                                              {opt.label}
+                                            </button>
+                                          );
+                                        })}
+                                      </div>
+                                    )}
+
+                                    {guiBetType === "nagashi" && normT === "3連複" && (
+                                      <div
+                                        style={{
+                                          display: "flex",
+                                          gap: "0.35rem",
+                                          background: "rgba(0,0,0,0.15)",
+                                          padding: "0.25rem",
+                                          borderRadius: "6px",
+                                        }}
+                                      >
+                                        {[
+                                          { count: 1 as const, label: "1頭軸" },
+                                          { count: 2 as const, label: "2頭軸" },
+                                        ].map((opt) => (
+                                          <button
+                                            key={opt.count}
+                                            type="button"
+                                            onClick={() => {
+                                              setGuiNagashiAxisCount(opt.count);
+                                              const s1 = guiSelection1;
+                                              let s2 = guiSelection2;
+                                              let s3 = guiSelection3;
+                                              if (
+                                                opt.count === 2 &&
+                                                guiSelection3.length === 0 &&
+                                                guiSelection2.length > 0
+                                              ) {
+                                                s3 = guiSelection2;
+                                                s2 = [];
+                                                setGuiSelection3(s3);
+                                                setGuiSelection2(s2);
+                                              } else if (
+                                                opt.count === 1 &&
+                                                guiSelection3.length > 0 &&
+                                                guiSelection2.length === 0
+                                              ) {
+                                                s2 = guiSelection3;
+                                                s3 = [];
+                                                setGuiSelection2(s2);
+                                                setGuiSelection3(s3);
+                                              }
+                                              updateTicketSelectionFromGui(
+                                                index,
+                                                ticket.type,
+                                                guiBetType,
+                                                s1,
+                                                s2,
+                                                s3,
+                                                opt.count,
+                                                guiNagashiOption,
+                                              );
+                                            }}
+                                            className="btn"
+                                            style={{
+                                              flex: 1,
+                                              padding: "0.3rem",
+                                              fontSize: "0.68rem",
+                                              borderRadius: "4px",
+                                              background:
+                                                guiNagashiAxisCount === opt.count
+                                                  ? "var(--grad-primary)"
+                                                  : "transparent",
+                                              color:
+                                                guiNagashiAxisCount === opt.count
+                                                  ? "#fff"
+                                                  : "var(--text-secondary)",
+                                              boxShadow: "none",
+                                              border: "none",
+                                              cursor: "pointer",
+                                            }}
+                                          >
+                                            {opt.label}
+                                          </button>
+                                        ))}
+                                      </div>
+                                    )}
+
+                                    {guiBetType === "nagashi" && normT === "3連単" && (
+                                      <div
+                                        style={{
+                                          display: "flex",
+                                          flexDirection: "column",
+                                          gap: "0.35rem",
+                                        }}
+                                      >
+                                        {/* 軸数切り替え */}
+                                        <div
+                                          style={{
+                                            display: "flex",
+                                            gap: "0.35rem",
+                                            background: "rgba(0,0,0,0.15)",
+                                            padding: "0.25rem",
+                                            borderRadius: "6px",
+                                          }}
+                                        >
+                                          {[
+                                            { count: 1 as const, label: "1頭軸" },
+                                            { count: 2 as const, label: "2頭軸" },
+                                          ].map((opt) => (
+                                            <button
+                                              key={opt.count}
+                                              type="button"
+                                              onClick={() => {
+                                                setGuiNagashiAxisCount(opt.count);
+                                                const defaultOpt =
+                                                  opt.count === 1
+                                                    ? "1着固定"
+                                                    : "1_2着固定";
+                                                setGuiNagashiOption(defaultOpt);
+                                                const s1 = guiSelection1;
+                                                let s2 = guiSelection2;
+                                                let s3 = guiSelection3;
+                                                if (
+                                                  opt.count === 2 &&
+                                                  guiSelection3.length === 0 &&
+                                                  guiSelection2.length > 0
+                                                ) {
+                                                  s3 = guiSelection2;
+                                                  s2 = [];
+                                                  setGuiSelection3(s3);
+                                                  setGuiSelection2(s2);
+                                                } else if (
+                                                  opt.count === 1 &&
+                                                  guiSelection3.length > 0 &&
+                                                  guiSelection2.length === 0
+                                                ) {
+                                                  s2 = guiSelection3;
+                                                  s3 = [];
+                                                  setGuiSelection2(s2);
+                                                  setGuiSelection3(s3);
+                                                }
+                                                updateTicketSelectionFromGui(
+                                                  index,
+                                                  ticket.type,
+                                                  guiBetType,
+                                                  s1,
+                                                  s2,
+                                                  s3,
+                                                  opt.count,
+                                                  defaultOpt,
+                                                );
+                                              }}
+                                              className="btn"
+                                              style={{
+                                                flex: 1,
+                                                padding: "0.3rem",
+                                                fontSize: "0.68rem",
+                                                borderRadius: "4px",
+                                                background:
+                                                  guiNagashiAxisCount === opt.count
+                                                    ? "var(--grad-primary)"
+                                                    : "transparent",
+                                                color:
+                                                  guiNagashiAxisCount === opt.count
+                                                    ? "#fff"
+                                                    : "var(--text-secondary)",
+                                                boxShadow: "none",
+                                                border: "none",
+                                                cursor: "pointer",
+                                              }}
+                                            >
+                                              {opt.label}
+                                            </button>
+                                          ))}
+                                        </div>
+
+                                        {/* 着固定 / マルチ切り替え */}
+                                        <div
+                                          style={{
+                                            display: "flex",
+                                            gap: "0.25rem",
+                                            background: "rgba(0,0,0,0.15)",
+                                            padding: "0.25rem",
+                                            borderRadius: "6px",
+                                          }}
+                                        >
+                                          {(guiNagashiAxisCount === 1
+                                            ? [
+                                                { key: "1着固定", label: "1着固定" },
+                                                { key: "2着固定", label: "2着固定" },
+                                                { key: "3着固定", label: "3着固定" },
+                                                { key: "multi", label: "マルチ" },
+                                              ]
+                                            : [
+                                                { key: "1_2着固定", label: "1・2着固定" },
+                                                { key: "1_3着固定", label: "1・3着固定" },
+                                                { key: "2_3着固定", label: "2・3着固定" },
+                                                { key: "multi", label: "マルチ" },
+                                              ]
+                                          ).map((opt) => {
+                                            const isSelected =
+                                              guiNagashiOption === opt.key ||
+                                              ((opt.key === "1着固定" ||
+                                                opt.key === "1_2着固定") &&
+                                                (!guiNagashiOption ||
+                                                  guiNagashiOption === "default"));
+                                            return (
+                                              <button
+                                                key={opt.key}
+                                                type="button"
+                                                onClick={() => {
+                                                  setGuiNagashiOption(opt.key);
+                                                  updateTicketSelectionFromGui(
+                                                    index,
+                                                    ticket.type,
+                                                    guiBetType,
+                                                    guiSelection1,
+                                                    guiSelection2,
+                                                    guiSelection3,
+                                                    guiNagashiAxisCount,
+                                                    opt.key,
+                                                  );
+                                                }}
+                                                className="btn"
+                                                style={{
+                                                  flex: 1,
+                                                  padding: "0.3rem",
+                                                  fontSize: "0.68rem",
+                                                  borderRadius: "4px",
+                                                  background: isSelected
+                                                    ? "var(--grad-primary)"
+                                                    : "transparent",
+                                                  color: isSelected
+                                                    ? "#fff"
+                                                    : "var(--text-secondary)",
+                                                  boxShadow: "none",
+                                                  border: "none",
+                                                  cursor: "pointer",
+                                                  whiteSpace: "nowrap",
+                                                }}
+                                              >
+                                                {opt.label}
+                                              </button>
+                                            );
+                                          })}
+                                        </div>
+                                      </div>
+                                    )}
                                   </div>
                                 )}
 
