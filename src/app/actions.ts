@@ -29,6 +29,7 @@ export interface RaceResult {
 
 export interface ScrapedHorse {
   waku: number;
+  gate?: number;
   umaban: number;
   horseName: string;
   jockey?: string;

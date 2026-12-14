@@ -221,7 +221,9 @@ export function expandTicketSelection(
               }
             } else {
               results.push(
-                [singleAxis, opp].sort((a, b) => Number(a) - Number(b)).join("-"),
+                [singleAxis, opp]
+                  .sort((a, b) => Number(a) - Number(b))
+                  .join("-"),
               );
             }
           }
@@ -373,4 +375,121 @@ export function expandTicketSelection(
   }
 
   return [clean];
+}
+
+// Calculate payouts and hit statuses for an array of tickets based on scraped dividends
+export function calculateTicketsPayout<
+  T extends {
+    type: string;
+    selection: string;
+    investment: number;
+    payout: number;
+    isHit: boolean;
+  },
+>(
+  ticketsList: T[],
+  scrapedPayouts: Record<string, { selection: string; amount: number }[]>,
+): T[] {
+  if (!scrapedPayouts || Object.keys(scrapedPayouts).length === 0) {
+    return ticketsList;
+  }
+
+  const normalize = (s: string) =>
+    parseNumList(s)
+      .sort((a, b) => Number(a) - Number(b))
+      .join("-");
+
+  return ticketsList.map((t) => {
+    const normType = normalizeTicketType(t.type);
+
+    // 1. Check Special 応援馬券 Support Wagers
+    if (normType === "応援馬券") {
+      const tanshoPayouts = scrapedPayouts["単勝"];
+      const fukushoPayouts = scrapedPayouts["複勝"];
+
+      let supportPayout = 0;
+      let isSupportHit = false;
+      const targetHorseNums = expandTicketSelection("応援馬券", t.selection);
+      if (targetHorseNums.length === 0)
+        return { ...t, isHit: false, payout: 0 };
+
+      // Each horse has 1 unit of 単勝 and 1 unit of 複勝 (total bets = targetHorseNums.length * 2)
+      const totalBets = targetHorseNums.length * 2;
+      const unitInvestment = Math.round(t.investment / totalBets);
+
+      for (const targetHorseNum of targetHorseNums) {
+        if (tanshoPayouts) {
+          const matchedTansho = tanshoPayouts.find(
+            (p) => parseNumList(p.selection).join("-") === targetHorseNum,
+          );
+          if (matchedTansho) {
+            supportPayout += Math.round(
+              unitInvestment * (matchedTansho.amount / 100),
+            );
+            isSupportHit = true;
+          }
+        }
+        if (fukushoPayouts) {
+          const matchedFukusho = fukushoPayouts.find(
+            (p) => parseNumList(p.selection).join("-") === targetHorseNum,
+          );
+          if (matchedFukusho) {
+            supportPayout += Math.round(
+              unitInvestment * (matchedFukusho.amount / 100),
+            );
+            isSupportHit = true;
+          }
+        }
+      }
+
+      return {
+        ...t,
+        isHit: isSupportHit,
+        payout: supportPayout,
+      };
+    }
+
+    // 2. BOX, Nagashi, Formations or Plain Single Bets
+    const combos = expandTicketSelection(normType, t.selection);
+    if (combos.length === 0) return { ...t, isHit: false, payout: 0 };
+
+    const typePayouts = scrapedPayouts[normType] || scrapedPayouts[t.type];
+    if (!typePayouts) return { ...t, isHit: false, payout: 0 };
+
+    // Calculate investment unit cost per combination
+    const unitInvestment = Math.round(t.investment / combos.length);
+    const isOrderSensitive =
+      normType === "馬単" ||
+      normType === "3連単" ||
+      normType === "単勝" ||
+      normType === "複勝";
+
+    let totalPayoutForTicket = 0;
+    let isHit = false;
+
+    for (const combo of combos) {
+      const matched = typePayouts.find((p) => {
+        if (isOrderSensitive) {
+          return (
+            parseNumList(p.selection).join("-") ===
+            parseNumList(combo).join("-")
+          );
+        }
+        return normalize(p.selection) === normalize(combo);
+      });
+
+      if (matched) {
+        totalPayoutForTicket += Math.round(
+          unitInvestment * (matched.amount / 100),
+        );
+        isHit = true;
+      }
+    }
+
+    return {
+      ...t,
+      isHit,
+      payout: totalPayoutForTicket,
+    };
+  });
 }
