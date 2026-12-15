@@ -9,6 +9,7 @@ import {
   type MemoData,
   type TicketData,
   type RaceResult,
+  type ScrapedHorse,
   type ImportMode,
 } from "./actions";
 import {
@@ -16,17 +17,20 @@ import {
   sanitizeTicketSelection,
   normalizeTicketType,
   parseNumList,
+  calculateTicketsPayout,
 } from "@/lib/tickets";
+import {
+  SELECT_JRA_TRACKS,
+  SELECT_NAR_TRACKS,
+  SELECT_OVERSEAS_TRACKS,
+  ALL_SELECT_TRACKS,
+  extractRaceIdFromInput,
+  buildNetkeibaUrl,
+  isOverseasRace,
+} from "@/lib/tracks";
 import styles from "./page.module.css";
 
 export { expandTicketSelection };
-
-interface ScrapedHorse {
-  waku: number;
-  umaban: number;
-  horseName: string;
-  jockey?: string;
-}
 
 // JRA standard bracket color styling map
 const WAKU_COLORS: Record<
@@ -42,122 +46,6 @@ const WAKU_COLORS: Record<
   7: { bg: "#f97316", text: "#ffffff", border: "transparent" }, // 7枠: 橙
   8: { bg: "#ec4899", text: "#ffffff", border: "transparent" }, // 8枠: 桃
 };
-
-// Calculate payouts and hit statuses for an array of tickets based on scraped dividends
-function calculateTicketsPayout<
-  T extends {
-    type: string;
-    selection: string;
-    investment: number;
-    payout: number;
-    isHit: boolean;
-  },
->(
-  ticketsList: T[],
-  scrapedPayouts: Record<string, { selection: string; amount: number }[]>,
-): T[] {
-  if (!scrapedPayouts || Object.keys(scrapedPayouts).length === 0) {
-    return ticketsList;
-  }
-
-  const normalize = (s: string) =>
-    parseNumList(s)
-      .sort((a, b) => Number(a) - Number(b))
-      .join("-");
-
-  return ticketsList.map((t) => {
-    const normType = normalizeTicketType(t.type);
-
-    // 1. Check Special 応援馬券 Support Wagers
-    if (normType === "応援馬券") {
-      const tanshoPayouts = scrapedPayouts["単勝"];
-      const fukushoPayouts = scrapedPayouts["複勝"];
-
-      let supportPayout = 0;
-      let isSupportHit = false;
-      const targetHorseNums = expandTicketSelection("応援馬券", t.selection);
-      if (targetHorseNums.length === 0) return { ...t, isHit: false, payout: 0 };
-
-      // Each horse has 1 unit of 単勝 and 1 unit of 複勝 (total bets = targetHorseNums.length * 2)
-      const totalBets = targetHorseNums.length * 2;
-      const unitInvestment = Math.round(t.investment / totalBets);
-
-      for (const targetHorseNum of targetHorseNums) {
-        if (tanshoPayouts) {
-          const matchedTansho = tanshoPayouts.find(
-            (p) => parseNumList(p.selection).join("-") === targetHorseNum,
-          );
-          if (matchedTansho) {
-            supportPayout += Math.round(
-              unitInvestment * (matchedTansho.amount / 100),
-            );
-            isSupportHit = true;
-          }
-        }
-        if (fukushoPayouts) {
-          const matchedFukusho = fukushoPayouts.find(
-            (p) => parseNumList(p.selection).join("-") === targetHorseNum,
-          );
-          if (matchedFukusho) {
-            supportPayout += Math.round(
-              unitInvestment * (matchedFukusho.amount / 100),
-            );
-            isSupportHit = true;
-          }
-        }
-      }
-
-      return {
-        ...t,
-        isHit: isSupportHit,
-        payout: supportPayout,
-      };
-    }
-
-    // 2. BOX, Nagashi, Formations or Plain Single Bets
-    const combos = expandTicketSelection(normType, t.selection);
-    if (combos.length === 0) return { ...t, isHit: false, payout: 0 };
-
-    const typePayouts = scrapedPayouts[normType] || scrapedPayouts[t.type];
-    if (!typePayouts) return { ...t, isHit: false, payout: 0 };
-
-    // Calculate investment unit cost per combination
-    const unitInvestment = Math.round(t.investment / combos.length);
-    const isOrderSensitive =
-      normType === "馬単" ||
-      normType === "3連単" ||
-      normType === "単勝" ||
-      normType === "複勝";
-
-    let totalPayoutForTicket = 0;
-    let isHit = false;
-
-    for (const combo of combos) {
-      const matched = typePayouts.find((p) => {
-        if (isOrderSensitive) {
-          return (
-            parseNumList(p.selection).join("-") ===
-            parseNumList(combo).join("-")
-          );
-        }
-        return normalize(p.selection) === normalize(combo);
-      });
-
-      if (matched) {
-        totalPayoutForTicket += Math.round(
-          unitInvestment * (matched.amount / 100),
-        );
-        isHit = true;
-      }
-    }
-
-    return {
-      ...t,
-      isHit,
-      payout: totalPayoutForTicket,
-    };
-  });
-}
 
 // Initial dummy data with nested tickets and results
 const INITIAL_MEMOS: Omit<MemoData, "id">[] = [
@@ -612,6 +500,12 @@ export default function Home() {
     createDefaultTicket(),
   ]);
   const [syncingMemoId, setSyncingMemoId] = useState<string | null>(null);
+  const [scrapedIsOverseas, setScrapedIsOverseas] = useState(false);
+
+  const isCurrentRaceOverseas =
+    scrapedIsOverseas ||
+    isOverseasRace(extractRaceIdFromInput(netkeibaUrl), track) ||
+    fetchedHorses.some((h) => h.gate !== undefined);
 
   // Statistics Period Filter State (All, Week, Month, Year)
   const [statsPeriod, setStatsPeriod] = useState<StatsPeriod>("all");
@@ -1173,6 +1067,7 @@ export default function Home() {
       track?: string;
       raceNumber?: string;
       raceName?: string;
+      isOverseas?: boolean;
       horses?: ScrapedHorse[];
       payouts?: Record<string, { selection: string; amount: number }[]>;
       results?: RaceResult[];
@@ -1184,6 +1079,7 @@ export default function Home() {
     if (data.track) setTrack(data.track);
     if (data.raceNumber) setRaceNumber(data.raceNumber);
     if (data.raceName) setRaceName(data.raceName);
+    setScrapedIsOverseas(Boolean(data.isOverseas));
 
     // Reset predictions and load horses
     setHonmei("");
@@ -1226,14 +1122,9 @@ export default function Home() {
     // Generate and save netkeiba link
     let finalUrl = data.url || fallbackUrl || "";
     if (finalUrl && !finalUrl.startsWith("http")) {
-      const idMatch = finalUrl.match(/\b\d{12}\b/);
-      if (idMatch) {
-        const trackCode = idMatch[0].substring(4, 6);
-        const isNar = parseInt(trackCode, 10) >= 30;
-        const domain = isNar
-          ? "https://nar.netkeiba.com"
-          : "https://race.netkeiba.com";
-        finalUrl = `${domain}/race/result.html?race_id=${idMatch[0]}`;
+      const extractedId = extractRaceIdFromInput(finalUrl);
+      if (extractedId) {
+        finalUrl = buildNetkeibaUrl(extractedId, "result");
       }
     }
     setNetkeibaUrl(finalUrl);
@@ -1634,7 +1525,9 @@ export default function Home() {
       ? 8
       : fetchedHorses.length > 0
         ? Math.max(...fetchedHorses.map((h) => h.umaban), fetchedHorses.length)
-        : 18;
+        : isCurrentRaceOverseas
+          ? 24
+          : 18;
 
     const parseNumbers = (str: string) => {
       return parseNumList(str)
@@ -1806,15 +1699,20 @@ export default function Home() {
     setTickets(initialTickets);
     setScrapedResults(memo.resultList || []);
     setScrapedPayouts({});
+    setScrapedIsOverseas(false);
     setNetkeibaUrl(memo.netkeibaUrl || "");
 
     if (memo.fetchedHorses && memo.fetchedHorses.length > 0) {
       setFetchedHorses(memo.fetchedHorses);
     } else if (memo.resultList && memo.resultList.length > 0) {
       // Fallback for legacy records: restore from resultList (typically 3 finishing horses)
+      const isMemoOverseas = isOverseasRace(
+        extractRaceIdFromInput(memo.netkeibaUrl || ""),
+        memo.track,
+      );
       setFetchedHorses(
         memo.resultList.map((r) => ({
-          waku: 1,
+          waku: isMemoOverseas ? 0 : 1,
           umaban: parseInt(r.horseNumber, 10) || 1,
           horseName: r.horseName,
           jockey: r.jockey,
@@ -1829,17 +1727,17 @@ export default function Home() {
       fetch(`/api/scrape?url=${encodeURIComponent(memo.netkeibaUrl)}`)
         .then((r) => r.json())
         .then((data) => {
-          if (
-            editingIdRef.current === currentEditId &&
-            data &&
-            data.payouts &&
-            Object.keys(data.payouts).length > 0
-          ) {
-            setScrapedPayouts(data.payouts);
-            if (data.results && data.results.length > 0) {
-              setScrapedResults(data.results);
+          if (editingIdRef.current === currentEditId && data) {
+            if (typeof data.isOverseas === "boolean") {
+              setScrapedIsOverseas(data.isOverseas);
             }
-            setTickets((prev) => calculateTicketsPayout(prev, data.payouts));
+            if (data.payouts && Object.keys(data.payouts).length > 0) {
+              setScrapedPayouts(data.payouts);
+              if (data.results && data.results.length > 0) {
+                setScrapedResults(data.results);
+              }
+              setTickets((prev) => calculateTicketsPayout(prev, data.payouts));
+            }
           }
         })
         .catch((e) =>
@@ -1942,6 +1840,7 @@ export default function Home() {
     setFetchedHorses([]);
     setScrapedPayouts({});
     setScrapedResults([]);
+    setScrapedIsOverseas(false);
     setNetkeibaUrl("");
   };
 
@@ -3126,60 +3025,32 @@ export default function Home() {
                     id="track-select"
                     className="input-control"
                     value={track}
-                    onChange={(e) => setTrack(e.target.value)}
+                    onChange={(e) => {
+                      setTrack(e.target.value);
+                      setScrapedIsOverseas(false);
+                    }}
                   >
+                    {track && !ALL_SELECT_TRACKS.has(track) && (
+                      <optgroup label="取得・保存済みの開催場">
+                        <option value={track}>{track}</option>
+                      </optgroup>
+                    )}
                     <optgroup label="中央競馬 (JRA)">
-                      {[
-                        "東京",
-                        "中山",
-                        "京都",
-                        "阪神",
-                        "新潟",
-                        "中京",
-                        "小倉",
-                        "福島",
-                        "函館",
-                        "札幌",
-                      ].map((t) => (
+                      {SELECT_JRA_TRACKS.map((t) => (
                         <option key={t} value={t}>
                           {t}
                         </option>
                       ))}
                     </optgroup>
                     <optgroup label="地方競馬 (NAR)">
-                      {[
-                        "大井",
-                        "川崎",
-                        "船橋",
-                        "浦和",
-                        "門別",
-                        "盛岡",
-                        "水沢",
-                        "金沢",
-                        "笠松",
-                        "名古屋",
-                        "園田",
-                        "姫路",
-                        "高知",
-                        "佐賀",
-                        "ばんえい帯広",
-                        "地方(他)",
-                      ].map((t) => (
+                      {SELECT_NAR_TRACKS.map((t) => (
                         <option key={t} value={t}>
                           {t}
                         </option>
                       ))}
                     </optgroup>
                     <optgroup label="海外・その他">
-                      {[
-                        "ロンシャン",
-                        "デルマー",
-                        "サンタアニタ",
-                        "メイダン",
-                        "シャティン",
-                        "海外(他)",
-                        "その他",
-                      ].map((t) => (
+                      {SELECT_OVERSEAS_TRACKS.map((t) => (
                         <option key={t} value={t}>
                           {t}
                         </option>
@@ -3201,13 +3072,19 @@ export default function Home() {
                     value={raceNumber}
                     onChange={(e) => setRaceNumber(e.target.value)}
                   >
-                    {Array.from({ length: 12 }, (_, i) => String(i + 1)).map(
-                      (n) => (
-                        <option key={n} value={n}>
-                          {n}R
-                        </option>
-                      ),
-                    )}
+                    {Array.from(
+                      {
+                        length: Math.max(
+                          isCurrentRaceOverseas ? 14 : 12,
+                          parseInt(raceNumber, 10) || 12,
+                        ),
+                      },
+                      (_, i) => String(i + 1),
+                    ).map((n) => (
+                      <option key={n} value={n}>
+                        {n}R
+                      </option>
+                    ))}
                   </select>
                 </div>
                 <div
@@ -3370,10 +3247,14 @@ export default function Home() {
               {fetchedHorses.length > 0 && (
                 <div className={styles.fetchedHorsesSection}>
                   <div className={styles.fetchedHorsesTitle}>
-                    取得された出走馬 (馬番順・プルダウンで印を選択)
+                    {isCurrentRaceOverseas
+                      ? "取得された出走馬 (馬番順・G=ゲート番・プルダウンで印を選択)"
+                      : "取得された出走馬 (馬番順・プルダウンで印を選択)"}
                   </div>
                   <div className={styles.fetchedHorsesList}>
                     {fetchedHorses.map((horse) => {
+                      const isOverseasHorse =
+                        isCurrentRaceOverseas || horse.gate !== undefined;
                       const wakuStyle = WAKU_COLORS[horse.waku] || {
                         bg: "var(--bg-tertiary)",
                         text: "var(--text-primary)",
@@ -3394,28 +3275,57 @@ export default function Home() {
                           <div
                             style={{ display: "flex", alignItems: "center" }}
                           >
-                            {/* Waku Badge */}
-                            <span
-                              style={{
-                                display: "inline-flex",
-                                alignItems: "center",
-                                justifyContent: "center",
-                                width: "22px",
-                                height: "22px",
-                                borderRadius: "4px",
-                                fontSize: "0.75rem",
-                                fontWeight: "800",
-                                backgroundColor: wakuStyle.bg,
-                                color: wakuStyle.text,
-                                border:
-                                  wakuStyle.border !== "transparent"
-                                    ? `1px solid ${wakuStyle.border}`
-                                    : "none",
-                                marginRight: "0.4rem",
-                              }}
-                            >
-                              {horse.waku}
-                            </span>
+                            {/* Waku or Overseas Gate Badge */}
+                            {isOverseasHorse ? (
+                              <span
+                                title={
+                                  horse.gate !== undefined
+                                    ? `ゲート番 ${horse.gate}`
+                                    : "ゲート番未確定"
+                                }
+                                style={{
+                                  display: "inline-flex",
+                                  alignItems: "center",
+                                  justifyContent: "center",
+                                  minWidth: "28px",
+                                  height: "22px",
+                                  padding: "0 4px",
+                                  borderRadius: "4px",
+                                  fontSize: "0.7rem",
+                                  fontWeight: "700",
+                                  backgroundColor: "rgba(255, 255, 255, 0.08)",
+                                  color: "var(--text-secondary)",
+                                  border: "1px solid var(--border-color)",
+                                  marginRight: "0.4rem",
+                                }}
+                              >
+                                {horse.gate !== undefined
+                                  ? `G${horse.gate}`
+                                  : "-"}
+                              </span>
+                            ) : (
+                              <span
+                                style={{
+                                  display: "inline-flex",
+                                  alignItems: "center",
+                                  justifyContent: "center",
+                                  width: "22px",
+                                  height: "22px",
+                                  borderRadius: "4px",
+                                  fontSize: "0.75rem",
+                                  fontWeight: "800",
+                                  backgroundColor: wakuStyle.bg,
+                                  color: wakuStyle.text,
+                                  border:
+                                    wakuStyle.border !== "transparent"
+                                      ? `1px solid ${wakuStyle.border}`
+                                      : "none",
+                                  marginRight: "0.4rem",
+                                }}
+                              >
+                                {horse.waku > 0 ? horse.waku : "-"}
+                              </span>
+                            )}
                             {/* Umaban Badge */}
                             <span
                               style={{
@@ -3423,7 +3333,7 @@ export default function Home() {
                                 fontSize: "0.85rem",
                                 marginRight: "0.5rem",
                                 color: "var(--color-gold)",
-                                minWidth: "16px",
+                                minWidth: "20px",
                               }}
                             >
                               {horse.umaban}
@@ -3756,11 +3666,17 @@ export default function Home() {
                               "ワイド",
                               "3連複",
                               "3連単",
-                            ].map((t) => (
-                              <option key={t} value={t}>
-                                {t}
-                              </option>
-                            ))}
+                            ].map((t) => {
+                              const isDisabled =
+                                isCurrentRaceOverseas &&
+                                t === "枠連" &&
+                                ticket.type !== "枠連";
+                              return (
+                                <option key={t} value={t} disabled={isDisabled}>
+                                  {isDisabled ? "枠連 (海外対象外)" : t}
+                                </option>
+                              );
+                            })}
                           </select>
 
                           <div
@@ -4009,7 +3925,9 @@ export default function Home() {
                                     ...fetchedHorses.map((h) => h.umaban),
                                     fetchedHorses.length,
                                   )
-                                : 18;
+                                : isCurrentRaceOverseas
+                                  ? 24
+                                  : 18;
                             const horseList = Array.from(
                               { length: totalHorses },
                               (_, i) => i + 1,
@@ -4622,17 +4540,32 @@ export default function Home() {
                                       }
                                     } else {
                                       horseName = scrapedHorse
-                                        ? scrapedHorse.horseName
+                                        ? scrapedHorse.gate !== undefined
+                                          ? `${scrapedHorse.horseName} (G${scrapedHorse.gate})`
+                                          : scrapedHorse.horseName
                                         : `馬番 ${num}`;
-                                      waku = scrapedHorse
-                                        ? scrapedHorse.waku
-                                        : num <= 8
-                                          ? num
-                                          : Math.min(8, Math.ceil(num / 2));
-                                      wakuStyle = WAKU_COLORS[waku] || {
-                                        bg: "var(--bg-tertiary)",
-                                        text: "var(--text-primary)",
-                                      };
+                                      const isOverseasHorse =
+                                        isCurrentRaceOverseas ||
+                                        scrapedHorse?.gate !== undefined;
+                                      if (isOverseasHorse) {
+                                        waku = 0;
+                                        wakuStyle = {
+                                          bg: "rgba(255, 255, 255, 0.1)",
+                                          text: "var(--text-primary)",
+                                          border: "rgba(255, 255, 255, 0.2)",
+                                        };
+                                      } else {
+                                        waku = scrapedHorse
+                                          ? scrapedHorse.waku
+                                          : num <= 8
+                                            ? num
+                                            : Math.min(8, Math.ceil(num / 2));
+                                        wakuStyle = WAKU_COLORS[waku] || {
+                                          bg: "var(--bg-tertiary)",
+                                          text: "var(--text-primary)",
+                                          border: "transparent",
+                                        };
+                                      }
 
                                       const myMark = getHorseMark(
                                         num.toString(),
@@ -4698,7 +4631,8 @@ export default function Home() {
                                               display: "inline-flex",
                                               alignItems: "center",
                                               justifyContent: "center",
-                                              width: "20px",
+                                              minWidth: "22px",
+                                              padding: "0 3px",
                                               height: "20px",
                                               borderRadius: "4px",
                                               fontSize: "0.7rem",
