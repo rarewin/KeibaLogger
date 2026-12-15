@@ -246,6 +246,10 @@ export function getTrackSearchAliases(trackName: string): string[] {
   if (!normalized) return [];
 
   const aliases = new Set<string>([normalized]);
+  if (normalized === "ばんえい帯広") {
+    aliases.add("帯広(ば)");
+    aliases.add("帯広");
+  }
   for (const group of OVERSEAS_TRACK_ALIAS_GROUPS) {
     if (group.includes(normalized)) {
       for (const alias of group) {

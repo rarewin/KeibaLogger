@@ -99,9 +99,9 @@ describe("netkeiba-parser - 海外・国内 HTML パース", () => {
       `;
       const horses = extractHorsesWithDetails(html);
       assert.equal(horses.length, 2);
+      assert.equal("gate" in horses[0], false);
       assert.deepEqual(horses[0], {
         waku: 0,
-        gate: undefined,
         umaban: 3,
         horseName: "シンエンペラー",
         jockey: "坂井瑠星",
@@ -134,6 +134,22 @@ describe("netkeiba-parser - 海外・国内 HTML パース", () => {
           jockey: "北村友一",
         },
       ]);
+    });
+
+    it("国内 shutuba.html で枠順未確定（waku=0）でも gate プロパティは付与されない", () => {
+      const preDrawJraHtml = `
+        <table>
+          <tr class="HorseList" id="tr_1">
+            <td class="Waku Txt_C"><span></span></td>
+            <td class="Umaban1 Txt_C">1</td>
+            <td class="HorseInfo"><span class="HorseName"><a title="テストホース">テストホース</a></span></td>
+          </tr>
+        </table>
+      `;
+      const horses = extractHorsesWithDetails(preDrawJraHtml);
+      assert.equal(horses.length, 1);
+      assert.equal(horses[0].waku, 0);
+      assert.equal("gate" in horses[0], false);
     });
   });
 
@@ -327,6 +343,44 @@ describe("netkeiba-parser - 海外・国内 HTML パース", () => {
           raceNum: 7,
         }),
         "2025G4a00407",
+      );
+    });
+
+    it("札幌(地方) で JRA の札幌セクションへ誤マッチせず、<li> 境界を跨いで次のレースを誤取得しない", () => {
+      const dbHtml = `
+        <dl class="race_top_hold_list">
+          <dt class="race_top_hold_data"><p>札幌</p></dt>
+          <dd><ul>
+            <li><dl class="race_top_data_info fc"><dt>1R</dt><dd><a href="https://db.netkeiba.com/race/202501010101/">JRA札幌1R</a></dd></dl></li>
+          </ul></dd>
+        </dl>
+        <dl class="race_top_hold_list">
+          <dt class="race_top_hold_data"><p>パリロンシャン</p></dt>
+          <dd><ul>
+            <li><dl class="race_top_data_info fc"><dt>4R</dt><dd>リンクなし</dd></dl></li>
+            <li><dl class="race_top_data_info fc"><dt>5R</dt><dd><a href="https://db.netkeiba.com/race/2025C8020105/">凱旋門賞</a></dd></dl></li>
+          </ul></dd>
+        </dl>
+      `;
+
+      assert.equal(
+        findRaceIdInDbListHtml(dbHtml, {
+          year: "2025",
+          trackCode: undefined,
+          trackAliases: ["札幌(地方)"],
+          raceNum: 1,
+        }),
+        null,
+      );
+
+      assert.equal(
+        findRaceIdInDbListHtml(dbHtml, {
+          year: "2025",
+          trackCode: undefined,
+          trackAliases: ["パリロンシャン"],
+          raceNum: 4,
+        }),
+        null,
       );
     });
 

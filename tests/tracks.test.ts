@@ -128,6 +128,7 @@ describe("tracks - 海外・国内 race_id と開催場判定", () => {
     it("国内帯広・ばんえい正規化と海外開催場判定が正しく動く", () => {
       assert.equal(normalizeTrackName("帯広(ば)"), "ばんえい帯広");
       assert.equal(normalizeTrackName("東京競馬場"), "東京");
+      assert.ok(getTrackSearchAliases("ばんえい帯広").includes("帯広(ば)"));
 
       assert.equal(isOverseasTrackName("東京"), false);
       assert.equal(isOverseasTrackName("大井"), false);

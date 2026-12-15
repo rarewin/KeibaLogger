@@ -142,6 +142,9 @@ function extractJockeyFromRow(row: string): string | undefined {
   return jockey || undefined;
 }
 
+const NUM_TXT_C_CELL_REGEX =
+  /<td[^>]*class=["'](?=[^"']*\bNum\b)(?=[^"']*\bTxt_C\b)(?![^"']*\bWaku\b)[^"']*["'][^>]*>([\s\S]*?)<\/td>/i;
+
 /**
  * Extracts the horse number (馬番) from a result.html row without confusing it with the gate/waku cell (Num Waku).
  */
@@ -155,9 +158,7 @@ function extractResultUmabanFromRow(row: string): number | null {
   }
 
   // JRA & Overseas result.html: <td class="Num Txt_C"><div>11</div></td>
-  const numTxtCCell = row.match(
-    /<td[^>]*class=["'](?=[^"']*\bNum\b)(?=[^"']*\bTxt_C\b)(?![^"']*\bWaku\b)[^"']*["'][^>]*>([\s\S]*?)<\/td>/i,
-  );
+  const numTxtCCell = row.match(NUM_TXT_C_CELL_REGEX);
   if (numTxtCCell?.[1]) {
     const m = stripTags(numTxtCCell[1]).match(/(\d+)/);
     if (m) return parseInt(m[1], 10);
@@ -173,11 +174,7 @@ function extractResultUmabanFromRow(row: string): number | null {
   }
 
   // NAR result.html fallback: Waku is "Num Waku{1-8}" and Umaban is "Num Waku" (no digit in class)
-  const hasNumTxtCCell =
-    /<td[^>]*class=["'](?=[^"']*\bNum\b)(?=[^"']*\bTxt_C\b)(?![^"']*\bWaku\b)[^"']*["'][^>]*>/i.test(
-      row,
-    );
-  if (!hasNumTxtCCell) {
+  if (!numTxtCCell) {
     const narUmabanCell = row.match(
       /<td[^>]*class=["']Num\s+Waku["'][^>]*>([\s\S]*?)<\/td>/i,
     );
@@ -268,10 +265,7 @@ export function extractHorsesWithDetails(
       /<td[^>]*class=["']([^"']*\bWaku(\d+)\b[^"']*)["'][^>]*>([\s\S]*?)<\/td>/i,
     );
     // Unnumbered "Num Waku" cell (Overseas result.html gate cell when Num Txt_C is also present)
-    const hasNumTxtCCell =
-      /<td[^>]*class=["'](?=[^"']*\bNum\b)(?=[^"']*\bTxt_C\b)(?![^"']*\bWaku\b)[^"']*["'][^>]*>/i.test(
-        row,
-      );
+    const hasNumTxtCCell = NUM_TXT_C_CELL_REGEX.test(row);
     const unnumberedNumWakuCell =
       !numberedWakuCell && hasNumTxtCCell
         ? row.match(
@@ -330,7 +324,9 @@ export function extractHorsesWithDetails(
     if (isGateMode) {
       uniqueMap.set(raw.umaban, {
         waku: 0,
-        gate: raw.cellGateOrWakuNum,
+        ...(raw.cellGateOrWakuNum !== undefined
+          ? { gate: raw.cellGateOrWakuNum }
+          : {}),
         umaban: raw.umaban,
         horseName: raw.horseName,
         jockey: raw.jockey,
@@ -582,19 +578,21 @@ export function findRaceIdInDbListHtml(
     if (!sectionTrack) continue;
 
     const matchesTrack = trackAliases.some(
-      (alias) =>
-        sectionTrack === alias ||
-        sectionTrack.includes(alias) ||
-        alias.includes(sectionTrack),
+      (alias) => sectionTrack === alias || sectionTrack.includes(alias),
     );
     if (!matchesTrack) continue;
 
-    const racePattern = new RegExp(
-      `<dt[^>]*>\\s*0?${raceNum}R\\s*<\\/dt>[\\s\\S]*?\\/race\\/(\\d{4}[A-Za-z0-9]{8})\\/`,
-      "i",
-    );
-    const rMatch = section.match(racePattern);
-    if (rMatch) return rMatch[1];
+    const raceDtRegex = new RegExp(`^0?${raceNum}R$`, "i");
+    const liMatches = [...section.matchAll(/<li\b[^>]*>([\s\S]*?)<\/li>/gi)];
+    for (const liMatch of liMatches) {
+      const liBlock = liMatch[1];
+      const dtMatch = liBlock.match(/<dt[^>]*>([\s\S]*?)<\/dt>/i);
+      const dtText = dtMatch ? stripTags(dtMatch[1]) : "";
+      if (!raceDtRegex.test(dtText)) continue;
+
+      const idMatch = liBlock.match(/\/race\/(\d{4}[A-Za-z0-9]{8})\//);
+      if (idMatch) return idMatch[1];
+    }
   }
 
   return null;

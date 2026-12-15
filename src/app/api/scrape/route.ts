@@ -172,12 +172,19 @@ interface ResolvedRace {
   url: string;
   track: string;
   raceNumber: string;
+  date: string;
+}
+
+function formatYyyymmddToIso(yyyymmdd: string): string {
+  if (yyyymmdd.length !== 8) return yyyymmdd;
+  return `${yyyymmdd.substring(0, 4)}-${yyyymmdd.substring(4, 6)}-${yyyymmdd.substring(6, 8)}`;
 }
 
 function buildResolvedRace(
   raceId: string,
   fallbackTrack: string,
   raceNum: number,
+  yyyymmdd: string,
 ): ResolvedRace {
   const isNar = isNarTarget("", raceId);
   const foundTrackCode = raceId.substring(4, 6);
@@ -187,6 +194,7 @@ function buildResolvedRace(
     url: buildNetkeibaUrl(raceId, "result"),
     track: ALL_TRACKS[foundTrackCode] || fallbackTrack,
     raceNumber: String(raceNum),
+    date: formatYyyymmddToIso(yyyymmdd),
   };
 }
 
@@ -215,7 +223,7 @@ async function resolveRaceId(
   // 1. If it's a known NAR track, construct predictable NAR race ID
   if (isKnownNar && trackCode) {
     const narId = `${year}${trackCode}${mmdd}${raceNumPadded}`;
-    return buildResolvedRace(narId, normalizedTrack, raceNum);
+    return buildResolvedRace(narId, normalizedTrack, raceNum, yyyymmdd);
   }
 
   // 2. Query race.netkeiba.com/top/race_list_sub.html?kaisai_date=YYYYMMDD (skip for known overseas tracks)
@@ -232,7 +240,7 @@ async function resolveRaceId(
           raceNum,
         });
         if (foundId) {
-          return buildResolvedRace(foundId, normalizedTrack, raceNum);
+          return buildResolvedRace(foundId, normalizedTrack, raceNum, yyyymmdd);
         }
       }
     } catch {
@@ -261,7 +269,7 @@ async function resolveRaceId(
         raceNum,
       });
       if (foundId) {
-        return buildResolvedRace(foundId, normalizedTrack, raceNum);
+        return buildResolvedRace(foundId, normalizedTrack, raceNum, targetDate);
       }
     } catch {
       // continue to next date candidate
@@ -280,7 +288,7 @@ export async function GET(request: NextRequest) {
 
   let resolvedTrack = paramTrack;
   let resolvedRaceNumber = paramRaceNumber;
-  const resolvedDate = paramDate;
+  let resolvedDate = paramDate;
 
   // If no direct URL/ID is given, attempt to resolve from date, track, and raceNumber
   if (!target && paramDate && paramTrack && paramRaceNumber) {
@@ -293,6 +301,7 @@ export async function GET(request: NextRequest) {
       target = resolved.url;
       resolvedTrack = resolved.track;
       resolvedRaceNumber = resolved.raceNumber;
+      if (resolved.date) resolvedDate = resolved.date;
     } else {
       return NextResponse.json(
         {
@@ -313,9 +322,6 @@ export async function GET(request: NextRequest) {
   const raceId = extractRaceIdFromInput(target);
   const isNar = isNarTarget(target, raceId);
   const isOverseas = isOverseasRace(raceId, resolvedTrack);
-  const domain = isNar
-    ? "https://nar.netkeiba.com"
-    : "https://race.netkeiba.com";
 
   let scrapedData: {
     success: boolean;
@@ -339,8 +345,8 @@ export async function GET(request: NextRequest) {
     // shutuba.html provides the complete, authoritative runner list (avoiding partial lists during race flash updates)
     // result.html provides payouts and official finishing order (if already run)
     if (raceId) {
-      const shutubaUrl = `${domain}/race/shutuba.html?race_id=${raceId}`;
-      const resultUrl = `${domain}/race/result.html?race_id=${raceId}`;
+      const shutubaUrl = buildNetkeibaUrl(raceId, "shutuba");
+      const resultUrl = buildNetkeibaUrl(raceId, "result");
 
       const [shutubaRes, resultRes] = await Promise.allSettled([
         fetchHttpBuffer(shutubaUrl, 8000),
@@ -449,7 +455,7 @@ export async function GET(request: NextRequest) {
       const detectedOverseas =
         isOverseas ||
         title.includes("海外競馬") ||
-        horses.some((h) => h.gate !== undefined || h.waku === 0);
+        horses.some((h) => h.gate !== undefined);
 
       if (horses.length > 0) {
         scrapedData = {
@@ -462,7 +468,10 @@ export async function GET(request: NextRequest) {
               ? "scraped-nar-entries"
               : "scraped-netkeiba-entries",
           url: raceId
-            ? `${domain}/race/${hasResultsOrPayouts ? "result" : "shutuba"}.html?race_id=${raceId}`
+            ? buildNetkeibaUrl(
+                raceId,
+                hasResultsOrPayouts ? "result" : "shutuba",
+              )
             : target,
           date: dateVal,
           track,

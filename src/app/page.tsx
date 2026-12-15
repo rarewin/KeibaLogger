@@ -26,7 +26,6 @@ import {
   ALL_SELECT_TRACKS,
   extractRaceIdFromInput,
   buildNetkeibaUrl,
-  isOverseasTrackName,
   isOverseasRace,
 } from "@/lib/tracks";
 import styles from "./page.module.css";
@@ -501,10 +500,12 @@ export default function Home() {
     createDefaultTicket(),
   ]);
   const [syncingMemoId, setSyncingMemoId] = useState<string | null>(null);
+  const [scrapedIsOverseas, setScrapedIsOverseas] = useState(false);
 
   const isCurrentRaceOverseas =
+    scrapedIsOverseas ||
     isOverseasRace(extractRaceIdFromInput(netkeibaUrl), track) ||
-    fetchedHorses.some((h) => h.gate !== undefined || h.waku === 0);
+    fetchedHorses.some((h) => h.gate !== undefined);
 
   // Statistics Period Filter State (All, Week, Month, Year)
   const [statsPeriod, setStatsPeriod] = useState<StatsPeriod>("all");
@@ -1066,6 +1067,7 @@ export default function Home() {
       track?: string;
       raceNumber?: string;
       raceName?: string;
+      isOverseas?: boolean;
       horses?: ScrapedHorse[];
       payouts?: Record<string, { selection: string; amount: number }[]>;
       results?: RaceResult[];
@@ -1077,6 +1079,7 @@ export default function Home() {
     if (data.track) setTrack(data.track);
     if (data.raceNumber) setRaceNumber(data.raceNumber);
     if (data.raceName) setRaceName(data.raceName);
+    setScrapedIsOverseas(Boolean(data.isOverseas));
 
     // Reset predictions and load horses
     setHonmei("");
@@ -1696,6 +1699,7 @@ export default function Home() {
     setTickets(initialTickets);
     setScrapedResults(memo.resultList || []);
     setScrapedPayouts({});
+    setScrapedIsOverseas(false);
     setNetkeibaUrl(memo.netkeibaUrl || "");
 
     if (memo.fetchedHorses && memo.fetchedHorses.length > 0) {
@@ -1723,17 +1727,17 @@ export default function Home() {
       fetch(`/api/scrape?url=${encodeURIComponent(memo.netkeibaUrl)}`)
         .then((r) => r.json())
         .then((data) => {
-          if (
-            editingIdRef.current === currentEditId &&
-            data &&
-            data.payouts &&
-            Object.keys(data.payouts).length > 0
-          ) {
-            setScrapedPayouts(data.payouts);
-            if (data.results && data.results.length > 0) {
-              setScrapedResults(data.results);
+          if (editingIdRef.current === currentEditId && data) {
+            if (typeof data.isOverseas === "boolean") {
+              setScrapedIsOverseas(data.isOverseas);
             }
-            setTickets((prev) => calculateTicketsPayout(prev, data.payouts));
+            if (data.payouts && Object.keys(data.payouts).length > 0) {
+              setScrapedPayouts(data.payouts);
+              if (data.results && data.results.length > 0) {
+                setScrapedResults(data.results);
+              }
+              setTickets((prev) => calculateTicketsPayout(prev, data.payouts));
+            }
           }
         })
         .catch((e) =>
@@ -1836,6 +1840,7 @@ export default function Home() {
     setFetchedHorses([]);
     setScrapedPayouts({});
     setScrapedResults([]);
+    setScrapedIsOverseas(false);
     setNetkeibaUrl("");
   };
 
@@ -3020,7 +3025,10 @@ export default function Home() {
                     id="track-select"
                     className="input-control"
                     value={track}
-                    onChange={(e) => setTrack(e.target.value)}
+                    onChange={(e) => {
+                      setTrack(e.target.value);
+                      setScrapedIsOverseas(false);
+                    }}
                   >
                     {track && !ALL_SELECT_TRACKS.has(track) && (
                       <optgroup label="取得・保存済みの開催場">
@@ -3067,7 +3075,7 @@ export default function Home() {
                     {Array.from(
                       {
                         length: Math.max(
-                          isOverseasTrackName(track) ? 14 : 12,
+                          isCurrentRaceOverseas ? 14 : 12,
                           parseInt(raceNumber, 10) || 12,
                         ),
                       },
@@ -3246,9 +3254,7 @@ export default function Home() {
                   <div className={styles.fetchedHorsesList}>
                     {fetchedHorses.map((horse) => {
                       const isOverseasHorse =
-                        isCurrentRaceOverseas ||
-                        horse.gate !== undefined ||
-                        horse.waku === 0;
+                        isCurrentRaceOverseas || horse.gate !== undefined;
                       const wakuStyle = WAKU_COLORS[horse.waku] || {
                         bg: "var(--bg-tertiary)",
                         text: "var(--text-primary)",
@@ -3317,7 +3323,7 @@ export default function Home() {
                                   marginRight: "0.4rem",
                                 }}
                               >
-                                {horse.waku}
+                                {horse.waku > 0 ? horse.waku : "-"}
                               </span>
                             )}
                             {/* Umaban Badge */}
@@ -4540,10 +4546,7 @@ export default function Home() {
                                         : `馬番 ${num}`;
                                       const isOverseasHorse =
                                         isCurrentRaceOverseas ||
-                                        (scrapedHorse
-                                          ? scrapedHorse.waku === 0 ||
-                                            scrapedHorse.gate !== undefined
-                                          : false);
+                                        scrapedHorse?.gate !== undefined;
                                       if (isOverseasHorse) {
                                         waku = 0;
                                         wakuStyle = {
