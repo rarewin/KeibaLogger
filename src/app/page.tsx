@@ -18,6 +18,7 @@ import {
   mergeComplementedHorses,
   mergeFetchedRaceDataForForm,
   mergeSyncedMemoData,
+  normalizeDate,
 } from "@/lib/race-refetch";
 import {
   expandTicketSelection,
@@ -118,22 +119,6 @@ const INITIAL_MEMOS: Omit<MemoData, "id">[] = [
     ],
   },
 ];
-
-const normalizeDate = (dateStr: string): string => {
-  if (!dateStr) return "";
-  const clean = dateStr
-    .replace(/[年月]/g, "-")
-    .replace(/日/g, "")
-    .replace(/\//g, "-");
-  const parts = clean.split("-");
-  if (parts.length === 3) {
-    const y = parts[0].trim();
-    const m = parts[1].trim().padStart(2, "0");
-    const d = parts[2].trim().padStart(2, "0");
-    return `${y}-${m}-${d}`;
-  }
-  return dateStr;
-};
 
 type StatsPeriod = "all" | "week" | "month" | "year";
 type LogSortKey = "date" | "created" | "income" | "payout" | "recovery";
@@ -1081,7 +1066,7 @@ export default function Home() {
     },
     fallbackUrl?: string,
   ) => {
-    const isEditing = editingId !== null;
+    const isEditing = editingIdRef.current !== null;
     const merged = mergeFetchedRaceDataForForm(
       {
         isEditing,
@@ -1117,11 +1102,8 @@ export default function Home() {
       setHoshi("");
       setCheck("");
       setTickets(merged.tickets);
-    } else if (merged.payoutsRecalculated && data.payouts) {
-      const payouts = data.payouts;
-      setTickets((prev) =>
-        prev.length > 0 ? calculateTicketsPayout(prev, payouts) : prev,
-      );
+    } else if (merged.payoutsRecalculated) {
+      setTickets(merged.tickets);
     }
 
     // Safely reset dropdown and markcard GUI selections in both modes
@@ -1150,6 +1132,7 @@ export default function Home() {
       return;
     }
 
+    const requestEditingId = editingIdRef.current;
     setIsFetching(true);
     showToast(`「${date} ${track} ${raceNumber}R」のレース情報を検索中...`);
 
@@ -1166,9 +1149,11 @@ export default function Home() {
       }
 
       const data = await response.json();
+      if (editingIdRef.current !== requestEditingId) return;
       applyFetchedRaceData(data);
     } catch (err: unknown) {
       console.warn("Fetch by conditions failed:", err);
+      if (editingIdRef.current !== requestEditingId) return;
       const msg =
         err instanceof Error
           ? err.message
@@ -1181,7 +1166,8 @@ export default function Home() {
 
   // Handle URL fetch (or fallback to conditions if URL is empty)
   const handleFetchRaceInfo = async () => {
-    if (!urlInput.trim()) {
+    const trimmedInput = urlInput.trim();
+    if (!trimmedInput) {
       if (date && track && raceNumber) {
         await handleFetchByConditions();
         return;
@@ -1190,12 +1176,13 @@ export default function Home() {
       return;
     }
 
+    const requestEditingId = editingIdRef.current;
     setIsFetching(true);
     showToast("レース情報を検索中...");
 
     try {
       const response = await fetch(
-        `/api/scrape?url=${encodeURIComponent(urlInput.trim())}`,
+        `/api/scrape?url=${encodeURIComponent(trimmedInput)}`,
       );
       if (!response.ok) {
         const errJson = await response.json().catch(() => ({}));
@@ -1203,10 +1190,12 @@ export default function Home() {
       }
 
       const data = await response.json();
-      applyFetchedRaceData(data, urlInput.trim());
+      if (editingIdRef.current !== requestEditingId) return;
+      applyFetchedRaceData(data, trimmedInput);
       setUrlInput("");
     } catch (err: unknown) {
       console.warn("Fetch by URL failed:", err);
+      if (editingIdRef.current !== requestEditingId) return;
       const msg = err instanceof Error ? err.message : "URLからの取得に失敗しました";
       showToast(msg);
     } finally {
@@ -1747,11 +1736,11 @@ export default function Home() {
                 return merged.updated ? merged.horses : prev;
               });
             }
+            if (Array.isArray(data.results) && data.results.length > 0) {
+              setScrapedResults(data.results);
+            }
             if (data.payouts && Object.keys(data.payouts).length > 0) {
               setScrapedPayouts(data.payouts);
-              if (data.results && data.results.length > 0) {
-                setScrapedResults(data.results);
-              }
               setTickets((prev) => calculateTicketsPayout(prev, data.payouts));
             }
           }

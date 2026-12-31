@@ -117,7 +117,8 @@ const EMPTY_PREDICTION: PredictionMarks = {
   check: "",
 };
 
-function normalizeDateForQuery(dateStr: string): string {
+export function normalizeDate(dateStr: string): string {
+  if (!dateStr) return "";
   const clean = dateStr
     .trim()
     .replace(/[年月]/g, "-")
@@ -130,7 +131,7 @@ function normalizeDateForQuery(dateStr: string): string {
     const d = parts[2].trim().padStart(2, "0");
     return `${y}-${m}-${d}`;
   }
-  return clean;
+  return dateStr;
 }
 
 export function resolveNetkeibaUrl(
@@ -170,6 +171,34 @@ export function mergeComplementedHorses(
   if (shouldUpdate) {
     return { horses: incoming, updated: true };
   }
+
+  if (incoming.length > 0 && incoming.length === current.length) {
+    const currentByUmaban = new Map(current.map((h) => [h.umaban, h]));
+    const hasMissingFieldUpdate = incoming.some((inc) => {
+      const cur = currentByUmaban.get(inc.umaban);
+      if (!cur) return false;
+      const jockeyFilled = !cur.jockey?.trim() && Boolean(inc.jockey?.trim());
+      const gateFilled = cur.gate === undefined && inc.gate !== undefined;
+      return jockeyFilled || gateFilled;
+    });
+
+    if (hasMissingFieldUpdate) {
+      const incomingByUmaban = new Map(incoming.map((h) => [h.umaban, h]));
+      const merged = [...current]
+        .sort((a, b) => a.umaban - b.umaban)
+        .map((cur) => {
+          const inc = incomingByUmaban.get(cur.umaban);
+          if (!inc) return cur;
+          return {
+            ...cur,
+            jockey: inc.jockey?.trim() ? inc.jockey : cur.jockey,
+            gate: inc.gate ?? cur.gate,
+          };
+        });
+      return { horses: merged, updated: true };
+    }
+  }
+
   return { horses: current, updated: false };
 }
 
@@ -216,7 +245,8 @@ export function mergeFetchedRaceDataForForm(
     };
   }
 
-  const payoutsRecalculated = hasPayouts && state.tickets.length > 0;
+  const hasValidTickets = state.tickets.some((t) => t.selection.trim() !== "");
+  const payoutsRecalculated = hasPayouts && hasValidTickets;
   const tickets = payoutsRecalculated
     ? calculateTicketsPayout(state.tickets, data.payouts as ScrapedPayoutMap)
     : state.tickets;
@@ -266,7 +296,7 @@ export function buildScrapeUrlForMemo(memo: {
   const raceNumber = memo.raceNumber?.trim();
   if (date && track && raceNumber) {
     const query = new URLSearchParams({
-      date: normalizeDateForQuery(date),
+      date: normalizeDate(date),
       track,
       raceNumber,
     });

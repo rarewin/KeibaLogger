@@ -7,6 +7,7 @@ import {
   mergeComplementedHorses,
   mergeFetchedRaceDataForForm,
   mergeSyncedMemoData,
+  normalizeDate,
   type RefetchHorse,
   type RefetchRaceResult,
   type RefetchTicket,
@@ -266,6 +267,40 @@ describe("mergeFetchedRaceDataForForm", () => {
     assert.match(merged.toastMessage, /馬券・予想印を保持/);
     assert.doesNotMatch(merged.toastMessage, /再計算/);
   });
+
+  it("編集中で空チケットのみの場合は払戻金があっても再計算扱いにしない", () => {
+    const emptyTickets: RefetchTicket[] = [
+      {
+        type: "単勝",
+        selection: "   ",
+        investment: 100,
+        payout: 0,
+        isHit: false,
+      },
+    ];
+    const state = baseFormState({
+      isEditing: true,
+      tickets: emptyTickets,
+    });
+    const merged = mergeFetchedRaceDataForForm(
+      state,
+      {
+        track: "阪神",
+        raceNumber: "11",
+        raceName: "宝塚記念 (G1)",
+        horses: makeHorses(18),
+        results: sampleResults,
+        payouts: samplePayouts,
+      },
+      undefined,
+      defaultTicket,
+    );
+
+    assert.equal(merged.payoutsRecalculated, false);
+    assert.deepEqual(merged.tickets, emptyTickets);
+    assert.match(merged.toastMessage, /馬券・予想印を保持/);
+    assert.doesNotMatch(merged.toastMessage, /再計算/);
+  });
 });
 
 describe("mergeComplementedHorses", () => {
@@ -316,6 +351,23 @@ describe("mergeComplementedHorses", () => {
     });
     assert.equal(res.updated, true);
     assert.deepEqual(res.horses, normalized);
+  });
+
+  it("同頭数でもjockeyやgateが欠落している場合は既存値を落とさず補完する", () => {
+    const current: RefetchHorse[] = [
+      { waku: 0, umaban: 1, horseName: "馬A", jockey: "既存騎手" },
+      { waku: 0, umaban: 2, horseName: "馬B" },
+    ];
+    const incoming: RefetchHorse[] = [
+      { waku: 0, gate: 4, umaban: 2, horseName: "馬B", jockey: "補完騎手" },
+      { waku: 0, gate: 7, umaban: 1, horseName: "馬A" },
+    ];
+    const res = mergeComplementedHorses(current, incoming);
+    assert.equal(res.updated, true);
+    assert.deepEqual(res.horses, [
+      { waku: 0, gate: 7, umaban: 1, horseName: "馬A", jockey: "既存騎手" },
+      { waku: 0, gate: 4, umaban: 2, horseName: "馬B", jockey: "補完騎手" },
+    ]);
   });
 });
 
@@ -473,5 +525,15 @@ describe("mergeSyncedMemoData", () => {
     assert.equal(synced.updatedFields.netkeibaUrl, false);
     assert.equal(synced.memoPayload.netkeibaUrl, existingUrl);
     assert.equal(synced.memoPayload.fetchedHorses?.length, 16);
+  });
+});
+
+describe("normalizeDate", () => {
+  it("空文字・スラッシュ・日本語表記・既存ISO形式・不定形文字列を正しく処理する", () => {
+    assert.equal(normalizeDate(""), "");
+    assert.equal(normalizeDate("2025/5/4"), "2025-05-04");
+    assert.equal(normalizeDate("2025年5月4日"), "2025-05-04");
+    assert.equal(normalizeDate("2025-05-04"), "2025-05-04");
+    assert.equal(normalizeDate("unknown"), "unknown");
   });
 });
