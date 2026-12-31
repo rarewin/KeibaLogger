@@ -13,6 +13,13 @@ import {
   type ImportMode,
 } from "./actions";
 import {
+  buildScrapeUrlForMemo,
+  canSyncMemo,
+  mergeComplementedHorses,
+  mergeFetchedRaceDataForForm,
+  mergeSyncedMemoData,
+} from "@/lib/race-refetch";
+import {
   expandTicketSelection,
   sanitizeTicketSelection,
   normalizeTicketType,
@@ -25,7 +32,6 @@ import {
   SELECT_OVERSEAS_TRACKS,
   ALL_SELECT_TRACKS,
   extractRaceIdFromInput,
-  buildNetkeibaUrl,
   isOverseasRace,
 } from "@/lib/tracks";
 import styles from "./page.module.css";
@@ -1075,59 +1081,58 @@ export default function Home() {
     },
     fallbackUrl?: string,
   ) => {
-    if (data.date) setDate(data.date);
-    if (data.track) setTrack(data.track);
-    if (data.raceNumber) setRaceNumber(data.raceNumber);
-    if (data.raceName) setRaceName(data.raceName);
-    setScrapedIsOverseas(Boolean(data.isOverseas));
+    const isEditing = editingId !== null;
+    const merged = mergeFetchedRaceDataForForm(
+      {
+        isEditing,
+        date,
+        track,
+        raceNumber,
+        raceName,
+        isOverseas: scrapedIsOverseas,
+        netkeibaUrl,
+        prediction: { honmei, taiko, anago, renge, hoshi, check },
+        tickets,
+        fetchedHorses,
+        scrapedResults,
+        scrapedPayouts,
+      },
+      data,
+      fallbackUrl,
+      createDefaultTicket(),
+    );
 
-    // Reset predictions and load horses
-    setHonmei("");
-    setTaiko("");
-    setAnago("");
-    setRenge("");
-    setHoshi("");
-    setCheck("");
+    setDate(merged.date);
+    setTrack(merged.track);
+    setRaceNumber(merged.raceNumber);
+    setRaceName(merged.raceName);
+    setScrapedIsOverseas(merged.isOverseas);
+
+    // Reset predictions and tickets only for new registrations; preserve them when editing
+    if (!isEditing) {
+      setHonmei("");
+      setTaiko("");
+      setAnago("");
+      setRenge("");
+      setHoshi("");
+      setCheck("");
+      setTickets(merged.tickets);
+    } else if (merged.payoutsRecalculated && data.payouts) {
+      const payouts = data.payouts;
+      setTickets((prev) =>
+        prev.length > 0 ? calculateTicketsPayout(prev, payouts) : prev,
+      );
+    }
+
+    // Safely reset dropdown and markcard GUI selections in both modes
     setOpenMarkDropdownUmaban(null);
-
-    // Reset tickets and GUI markcard selection for the new race
-    setTickets([createDefaultTicket()]);
     resetTicketGuiState();
 
-    // Sort fetched horses by Umaban
-    const sortedHorses = (data.horses || []).sort(
-      (a: ScrapedHorse, b: ScrapedHorse) => a.umaban - b.umaban,
-    );
-    setFetchedHorses(sortedHorses);
-
-    // Load payouts and finishing order
-    if (data.payouts && Object.keys(data.payouts).length > 0) {
-      setScrapedPayouts(data.payouts);
-    } else {
-      setScrapedPayouts({});
-    }
-
-    if (data.results && data.results.length > 0) {
-      setScrapedResults(data.results);
-      showToast(
-        `「${data.track || ""} ${data.raceNumber ? data.raceNumber + "R " : ""}${data.raceName || ""}」の情報、結果、払戻金を自動取得しました！`,
-      );
-    } else {
-      setScrapedResults([]);
-      showToast(
-        `「${data.track || ""} ${data.raceNumber ? data.raceNumber + "R " : ""}${data.raceName || ""}」の出走馬情報を取得しました！`,
-      );
-    }
-
-    // Generate and save netkeiba link
-    let finalUrl = data.url || fallbackUrl || "";
-    if (finalUrl && !finalUrl.startsWith("http")) {
-      const extractedId = extractRaceIdFromInput(finalUrl);
-      if (extractedId) {
-        finalUrl = buildNetkeibaUrl(extractedId, "result");
-      }
-    }
-    setNetkeibaUrl(finalUrl);
+    setFetchedHorses(merged.fetchedHorses);
+    setScrapedPayouts(merged.scrapedPayouts);
+    setScrapedResults(merged.scrapedResults);
+    setNetkeibaUrl(merged.netkeibaUrl);
+    showToast(merged.toastMessage);
   };
 
   // Fetch race information based on Date + Track + Race Number
@@ -1702,7 +1707,10 @@ export default function Home() {
     setScrapedIsOverseas(false);
     setNetkeibaUrl(memo.netkeibaUrl || "");
 
-    if (memo.fetchedHorses && memo.fetchedHorses.length > 0) {
+    const hadSavedFetchedHorses = Boolean(
+      memo.fetchedHorses && memo.fetchedHorses.length > 0,
+    );
+    if (hadSavedFetchedHorses && memo.fetchedHorses) {
       setFetchedHorses(memo.fetchedHorses);
     } else if (memo.resultList && memo.resultList.length > 0) {
       // Fallback for legacy records: restore from resultList (typically 3 finishing horses)
@@ -1725,11 +1733,19 @@ export default function Home() {
     const currentEditId = memo.id;
     if (memo.netkeibaUrl) {
       fetch(`/api/scrape?url=${encodeURIComponent(memo.netkeibaUrl)}`)
-        .then((r) => r.json())
+        .then((r) => (r.ok ? r.json() : null))
         .then((data) => {
           if (editingIdRef.current === currentEditId && data) {
             if (typeof data.isOverseas === "boolean") {
               setScrapedIsOverseas(data.isOverseas);
+            }
+            if (Array.isArray(data.horses) && data.horses.length > 0) {
+              setFetchedHorses((prev) => {
+                const merged = mergeComplementedHorses(prev, data.horses, {
+                  forceWhenUnsaved: !hadSavedFetchedHorses,
+                });
+                return merged.updated ? merged.horses : prev;
+              });
             }
             if (data.payouts && Object.keys(data.payouts).length > 0) {
               setScrapedPayouts(data.payouts);
@@ -1752,8 +1768,11 @@ export default function Home() {
   // Sync / Refresh Race Results and Payouts for a saved memo
   const handleSyncMemoPayouts = async (memo: MemoData, e: React.MouseEvent) => {
     e.stopPropagation();
-    if (!memo.netkeibaUrl) {
-      showToast("netkeibaのURLが設定されていません");
+    const scrapeUrl = buildScrapeUrlForMemo(memo);
+    if (!scrapeUrl) {
+      showToast(
+        "同期に必要なURLまたは開催情報（日付・競馬場・レース番号）が不足しています",
+      );
       return;
     }
 
@@ -1761,61 +1780,33 @@ export default function Home() {
     showToast("最新のレース結果・払戻金を取得中...");
 
     try {
-      const response = await fetch(
-        `/api/scrape?url=${encodeURIComponent(memo.netkeibaUrl)}`,
-      );
-      if (!response.ok) throw new Error("取得に失敗しました");
+      const response = await fetch(scrapeUrl);
+      if (!response.ok) {
+        const errJson = await response.json().catch(() => ({}));
+        throw new Error(errJson.error || "取得に失敗しました");
+      }
       const data = await response.json();
 
-      if (!data.payouts || Object.keys(data.payouts).length === 0) {
-        showToast("払戻金データがまだ確定していないか、取得できませんでした");
-        setSyncingMemoId(null);
+      const syncResult = mergeSyncedMemoData(memo, data);
+      if (!syncResult.shouldSave) {
+        showToast(syncResult.toastMessage);
         return;
       }
 
-      const recomputedTickets = calculateTicketsPayout(
-        memo.tickets,
-        data.payouts,
-      );
-      const totalInvest = recomputedTickets.reduce(
-        (sum, t) => sum + getTicketCost(t),
-        0,
-      );
-      const totalPay = recomputedTickets.reduce((sum, t) => sum + t.payout, 0);
-
-      let finalResult: "hit" | "miss" | "pending" = "pending";
-      if (totalInvest > 0) {
-        if (totalPay > 0) {
-          finalResult = "hit";
-        } else {
-          finalResult = "miss";
-        }
-      }
-
-      const memoPayload: MemoData = {
-        ...memo,
-        result: finalResult,
-        resultList:
-          data.results && data.results.length > 0
-            ? data.results
-            : memo.resultList,
-        tickets: recomputedTickets.map((t) => ({
-          type: t.type,
-          selection: t.selection,
-          investment: t.investment,
-          payout: t.payout,
-          isHit: t.payout > 0 || (t as any).isHit === true,
-        })),
-      };
-
-      const res = await saveMemo(memoPayload);
+      const res = await saveMemo(syncResult.memoPayload);
       if (res.success) {
         await refreshMemos();
-        showToast("最新の払戻金と的中状況を同期・更新しました！");
+        showToast(syncResult.toastMessage);
+      } else {
+        showToast(res.error || "同期結果の保存に失敗しました");
       }
     } catch (err) {
       console.error("Error syncing memo payouts:", err);
-      showToast("払戻金の取得・同期に失敗しました");
+      const msg =
+        err instanceof Error
+          ? err.message
+          : "払戻金の取得・同期に失敗しました";
+      showToast(msg);
     } finally {
       setSyncingMemoId(null);
     }
@@ -6176,7 +6167,7 @@ export default function Home() {
                                   alignItems: "center",
                                 }}
                               >
-                                {memo.netkeibaUrl && (
+                                {canSyncMemo(memo) && (
                                   <button
                                     type="button"
                                     className={styles.deleteBtn}
